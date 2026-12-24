@@ -7,7 +7,7 @@ Claude Code subagents, hooks, and skills.
 - `skills/<name>/SKILL.md` - one folder per skill, with its own `reference.md` and `scripts/`
   - `office-reviewer` - edit and review .docx/.pptx/.xlsx with tracked changes, comments and a browser review page
 - `agents/` - subagent definitions
-  - `scout.md` - read-only context scout for large files, folders and web lookups
+  - `scout.md` - read-only context gatherer on Haiku: answers a question about files, folders or web pages
 - `hooks/` - hook scripts
   - `guard-scout.sh` - PreToolUse: sends large reads to a scout, saves big Bash output to a file
   - `stack-hint.sh` + `stack-lib.sh` - SessionStart/PreToolUse: tells the agent which package manager and task runner a project uses
