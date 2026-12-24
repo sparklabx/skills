@@ -7,7 +7,8 @@ command -v jq &>/dev/null || exit 0
 
 MAX_LINES=200   # file over this = large
 MAX_FILES=200   # dir tree over this = large
-MAX_BYTES=7000   # ~2k tokens: one file, one content-search dir or one Bash output over this = large (Bash: saved to a file, not shown)
+MAX_BYTES=7000   # ~2k tokens: one file or one content-search dir over this = large
+BASH_MAX_BYTES=16000   # ~4k tokens: Bash output over this is saved to a file, not shown
 OUT_DIR=${GUARD_OUT_DIR:-/tmp/claude-bash-out}   # GUARD_OUT_DIR is for the test only
 
 SKIP_DIRS=(.git node_modules .venv vendor dist)                                       # never counted or read
@@ -32,7 +33,7 @@ SCOUT REQUIRED: $1
 Do not scan this in the main context. Spawn Agent(subagent_type="scout").
 Large file → one scout (split by line range only for several thousand lines); large dir → split by subfolder; web → one scout per question.
 Launch independent scouts in ONE message so they run in parallel. Prompt each with:
-  "QUESTION: <what you need>. SCOPE: <path / line range / url / query>."
+  "QUESTION: <what you need>. FOR: <what the answer is for>. SCOPE: <path / line range / url / query>. LENGTH: <e.g. under 200 words>."
 Targeted follow-up is allowed afterwards: Read with offset+limit (limit <= $MAX_LINES), Grep with head_limit (1..$MAX_LINES).
 EOF
   exit 2
@@ -108,19 +109,22 @@ case "$TOOL" in
     # Background commands are left alone: Claude Code already writes their output to a file, and reading it is capped by Read/Bash.
     # shortcut: in auto mode a reviewed command (curl, git push…) is rejected once because the hook changed it; the model resends it
     # shortcut: permission allow rules like Bash(git status:*) won't match the wrapped text; the user has none, add a bypass if they do
-    # shortcut: an `exit` inside the command leaves the shell before the size check, so the output stays in the file and nothing is printed; fix if it shows up
+    # The EXIT trap prints the output when the command itself leaves the shell (`exit`, `set -e`). The redirect is still active
+    # inside the trap, so the real stdout is kept on fd 9.
+    # shortcut: `exec prog` or the command's own EXIT trap skips ours, so the output stays in the file and nothing is printed
     # shortcut: if /tmp fills up mid-command, output is cut off silently; ignore unless it happens
     # shortcut: the output dir is cleaned only for small outputs (big ones stay); the user clears it
     CMD=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // ""')
     [[ -n "$CMD" ]] || exit 0
     [[ "$(printf '%s' "$INPUT" | jq -r '.tool_input.run_in_background // false')" == true ]] && exit 0
-    if ! { mkdir -p "$OUT_DIR" && F=$(mktemp "$OUT_DIR/XXXXXX.out"); } 2>/dev/null; then
-      echo "/tmp is not writable, ask the user to fix it." >&2
+    # Xs must be last: BSD mktemp (macOS) leaves "XXXXXX.out" literal, so the 2nd call fails with "File exists"
+    if ! { mkdir -p "$OUT_DIR" && F=$(mktemp "$OUT_DIR/out.XXXXXX"); } 2>/dev/null; then
+      echo "guard-scout: cannot create a temp file in $OUT_DIR, ask the user to fix it." >&2
       exit 2
     fi
     F=$(printf '%q' "$F")  # shell-quoted: the path is pasted into the wrapper text
-    WRAPPED=$(printf '{\n%s\n} > %s 2>&1\n_gs=$?; _gn=$(wc -c < %s); if [ "$_gn" -le %s ]; then cat %s; rm -f %s; else echo "[output is $_gn bytes, saved at %s, use a scout, or Read it with limit <= %s]"; fi; (exit $_gs)' \
-      "$CMD" "$F" "$F" "$MAX_BYTES" "$F" "$F" "$F" "$MAX_LINES")
+    WRAPPED=$(printf '_gs_out() { _gn=$(wc -c < %s); if [ "$_gn" -le %s ]; then cat %s; rm -f %s; else echo "[output is $_gn bytes, saved at %s, use a scout, or Read it with limit <= %s]"; fi; }\nexec 9>&1; trap "_gs_out >&9" EXIT\n{\n%s\n} > %s 2>&1\n_gs=$?; trap - EXIT; exec 9>&-; _gs_out; (exit $_gs)' \
+      "$F" "$BASH_MAX_BYTES" "$F" "$F" "$F" "$MAX_LINES" "$CMD" "$F")
     # updatedInput replaces the whole tool_input, so every other field is copied through
     printf '%s' "$INPUT" | jq -c --arg c "$WRAPPED" '{hookSpecificOutput: {hookEventName: "PreToolUse", updatedInput: (.tool_input | .command = $c)}}'
     ;;
